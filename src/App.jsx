@@ -1,8 +1,8 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavLink, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import {
-  ArrowDown, ArrowLeft, ArrowRight, BadgeCheck, Check, ChevronDown, ChevronRight, Clock3, Headphones,
+  ArrowDown, ArrowLeft, ArrowRight, BadgeCheck, Check, ChevronDown, ChevronRight, Clock3, Headphones, LogOut,
   Heart, Menu, Minus, PackageCheck, Plus, Search, ShieldCheck, ShoppingBag, Smartphone, Sparkles,
   Truck, X,
 } from 'lucide-react';
@@ -10,48 +10,117 @@ import {
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 const api = axios.create({ baseURL: API_URL, withCredentials: true });
 const CartContext = createContext(null);
+const CustomerContext = createContext(null);
 const NoticeContext = createContext(() => {});
 const money = (amount = 0) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(amount);
 const imageFallback = 'https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?auto=format&fit=crop&w=800&q=85';
 
 function useCart() { return useContext(CartContext); }
+function useCustomer() { return useContext(CustomerContext); }
 function useNotice() { return useContext(NoticeContext); }
 function productPrice(product) { return Number(product.discountPrice ?? product.price ?? 0); }
 function getError(error) { return error.response?.data?.message || error.message || 'Something went wrong. Please try again.'; }
 
 function App() {
-  const [cart, setCart] = useState(() => {
+  const [guestCart, setGuestCart] = useState(() => {
     try { return JSON.parse(localStorage.getItem('santhan-cart') || '[]'); } catch { return []; }
   });
+  const [customer, setCustomer] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [serverCart, setServerCart] = useState([]);
+  const [cartLoading, setCartLoading] = useState(false);
+  const [cartError, setCartError] = useState('');
   const [notice, setNotice] = useState('');
-  useEffect(() => { localStorage.setItem('santhan-cart', JSON.stringify(cart)); }, [cart]);
+  useEffect(() => { localStorage.setItem('santhan-cart', JSON.stringify(guestCart)); }, [guestCart]);
+  useEffect(() => {
+    api.get('/auth/customer/me').then(({ data }) => setCustomer(data.customer || data.user || null))
+      .catch(() => setCustomer(null)).finally(() => setAuthLoading(false));
+  }, []);
+  useEffect(() => {
+    if (!customer) { setServerCart([]); setCartError(''); return; }
+    let active = true;
+    setCartLoading(true);
+    setCartError('');
+    api.get('/cart').then(({ data }) => {
+      if (active) {
+        setServerCart((data.cart?.items || []).filter((item) => item.product));
+        setCartError('');
+      }
+    }).catch((error) => { if (active) setCartError(getError(error)); })
+      .finally(() => { if (active) setCartLoading(false); });
+    return () => { active = false; };
+  }, [customer]);
   useEffect(() => {
     if (!notice) return undefined;
     const timer = setTimeout(() => setNotice(''), 3200);
     return () => clearTimeout(timer);
   }, [notice]);
+  const cart = customer ? serverCart : guestCart;
   const cartValue = useMemo(() => ({
-    cart,
-    add(product, quantity = 1) {
+    cart, loading: cartLoading, error: cartError, isServerCart: Boolean(customer),
+    async refresh() {
+      if (!customer) return;
+      setCartLoading(true); setCartError('');
+      try {
+        const { data } = await api.get('/cart');
+        setServerCart((data.cart?.items || []).filter((item) => item.product));
+        setCartError('');
+      } catch (error) { setCartError(getError(error)); }
+      finally { setCartLoading(false); }
+    },
+    async add(product, quantity = 1) {
       if (!product?._id) return;
-      setCart((items) => {
+      if (customer) {
+        const existing = serverCart.find((item) => (item.product?._id || item.product) === product._id);
+        const nextQuantity = Math.min((existing?.quantity || 0) + quantity, product.stock);
+        if (existing) await api.put(`/cart/${existing._id}`, { quantity: nextQuantity });
+        else await api.post('/cart', { productId: product._id, quantity: Math.min(quantity, product.stock) });
+        const { data } = await api.get('/cart');
+        setServerCart((data.cart?.items || []).filter((item) => item.product));
+        setCartError('');
+        return;
+      }
+      setGuestCart((items) => {
         const existing = items.find((item) => item.product._id === product._id);
         if (existing) return items.map((item) => item.product._id === product._id
           ? { ...item, quantity: Math.min(item.quantity + quantity, product.stock) } : item);
         return [...items, { product, quantity: Math.min(quantity, product.stock) }];
       });
     },
-    setQuantity(id, quantity) {
-      if (quantity < 1) return setCart((items) => items.filter((item) => item.product._id !== id));
-      setCart((items) => items.map((item) => item.product._id === id
+    async setQuantity(id, quantity) {
+      if (customer) {
+        const item = serverCart.find((entry) => entry._id === id);
+        if (!item) return;
+        if (quantity < 1) await api.delete(`/cart/${id}`);
+        else await api.put(`/cart/${id}`, { quantity: Math.min(quantity, item.product.stock) });
+        const { data } = await api.get('/cart');
+        setServerCart((data.cart?.items || []).filter((entry) => entry.product));
+        setCartError('');
+        return;
+      }
+      if (quantity < 1) return setGuestCart((items) => items.filter((item) => item.product._id !== id));
+      setGuestCart((items) => items.map((item) => item.product._id === id
         ? { ...item, quantity: Math.min(quantity, item.product.stock) } : item));
     },
-    remove(id) { setCart((items) => items.filter((item) => item.product._id !== id)); },
-    clear() { setCart([]); },
-  }), [cart]);
+    async remove(id) {
+      if (customer) {
+        await api.delete(`/cart/${id}`);
+        setServerCart((items) => items.filter((item) => item._id !== id));
+        setCartError('');
+      } else setGuestCart((items) => items.filter((item) => item.product._id !== id));
+    },
+    async clear() {
+      if (customer) {
+        // Checkout clears the server cart in the same transaction as the order.
+        setServerCart([]);
+        setCartError('');
+      } else setGuestCart([]);
+    },
+  }), [cart, cartError, cartLoading, customer, serverCart]);
   return (
-    <CartContext.Provider value={cartValue}>
-      <NoticeContext.Provider value={setNotice}>
+    <CustomerContext.Provider value={{ customer, setCustomer, authLoading }}>
+      <CartContext.Provider value={cartValue}>
+       <NoticeContext.Provider value={setNotice}>
         {notice && <div className="toast" role="status"><Check size={17} />{notice}</div>}
         <Routes>
           <Route element={<StoreLayout />}>
@@ -61,6 +130,16 @@ function App() {
             <Route path="/categories/:slug" element={<ProductsPage />} />
             <Route path="/cart" element={<CartPage />} />
             <Route path="/checkout" element={<CheckoutPage />} />
+            <Route path="/signup" element={<SignupPage />} />
+            <Route path="/login" element={<CustomerLoginPage />} />
+            <Route path="/customer/products" element={<CustomerGuard><ProductsPage /></CustomerGuard>} />
+            <Route path="/customer/products/:id" element={<CustomerGuard><ProductPage /></CustomerGuard>} />
+            <Route path="/customer/cart" element={<CustomerGuard><CartPage customerRoute /></CustomerGuard>} />
+            <Route path="/customer/checkout" element={<CustomerGuard><CustomerCheckoutPage /></CustomerGuard>} />
+            <Route path="/customer/dashboard" element={<CustomerGuard><CustomerDashboard /></CustomerGuard>} />
+            <Route path="/customer/orders" element={<CustomerGuard><CustomerOrders /></CustomerGuard>} />
+            <Route path="/customer/orders/:id" element={<CustomerGuard><CustomerOrderDetails /></CustomerGuard>} />
+            <Route path="/customer/profile" element={<CustomerGuard><CustomerProfile /></CustomerGuard>} />
             <Route path="/order-success" element={<OrderSuccessPage />} />
             <Route path="/track-order" element={<TrackOrderPage />} />
             <Route path="/about" element={<InfoPage page="about" />} />
@@ -83,16 +162,27 @@ function App() {
           <Route path="*" element={<NotFound />} />
         </Routes>
       </NoticeContext.Provider>
-    </CartContext.Provider>
+      </CartContext.Provider>
+    </CustomerContext.Provider>
   );
 }
 
 function StoreLayout() {
   const { cart } = useCart();
+  const { customer, setCustomer } = useCustomer();
   const [shop, setShop] = useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const navigate = useNavigate();
+  const notify = useNotice();
   useEffect(() => { api.get('/shop/settings').then(({ data }) => setShop(data.settings)).catch(() => {}); }, []);
   const count = cart.reduce((total, item) => total + item.quantity, 0);
+  async function logout() {
+    try {
+      await api.post('/auth/customer/logout');
+      setCustomer(null);
+      navigate('/', { replace: true });
+    } catch (error) { notify(getError(error)); }
+  }
   return (
     <div className="storefront">
       <div className="announcement"><Sparkles size={14} /> Your neighbourhood tech store <span className="announcement-dot">•</span> Here for all your tech needs</div>
@@ -105,10 +195,15 @@ function StoreLayout() {
           <nav className={`main-nav ${menuOpen ? 'is-open' : ''}`}>
             <NavLink to="/products" onClick={() => setMenuOpen(false)}>Shop all</NavLink><NavLink to="/products?featured=true" onClick={() => setMenuOpen(false)}>Featured</NavLink>
             <NavLink to="/about" onClick={() => setMenuOpen(false)}>Our story</NavLink><NavLink to="/contact" onClick={() => setMenuOpen(false)}>Contact</NavLink>
+            <NavLink to="/admin/login" onClick={() => setMenuOpen(false)}>Admin</NavLink>
+            {customer && <><NavLink to="/customer/dashboard" onClick={() => setMenuOpen(false)}>My account</NavLink><NavLink to="/customer/orders" onClick={() => setMenuOpen(false)}>Orders</NavLink></>}
           </nav>
           <div className="header-actions">
             <Link className="track-link" to="/track-order">Track order</Link>
-            <Link className="cart-button" to="/cart" aria-label={`Cart, ${count} items`}><ShoppingBag size={19} /><span>Cart</span><em>{count}</em></Link>
+            {customer ? <Link className="track-link" to="/customer/dashboard">{customer.name || 'Account'}</Link> : <Link className="track-link" to="/login">Sign in</Link>}
+            <Link className="admin-login-button" to="/admin/login"><ShieldCheck size={16} /><span>Admin</span></Link>
+            <Link className="cart-button" to={customer ? '/customer/cart' : '/cart'} aria-label={`Cart, ${count} items`}><ShoppingBag size={19} /><span>Cart</span><em>{count}</em></Link>
+            {customer && <button className="customer-logout" onClick={logout} aria-label="Sign out"><LogOut size={17} /></button>}
             <button className="icon-button mobile-menu" onClick={() => setMenuOpen(!menuOpen)} aria-label="Toggle navigation">{menuOpen ? <X /> : <Menu />}</button>
           </div>
         </div>
@@ -148,18 +243,27 @@ function SectionHeading({ eyebrow, title, copy, link, linkText = 'Explore all' }
 function ProductCard({ product }) {
   const { add } = useCart();
   const notify = useNotice();
+  const location = useLocation();
+  const productBase = location.pathname.startsWith('/customer/') ? '/customer/products' : '/products';
+  const [adding, setAdding] = useState(false);
+  async function addToCart() {
+    setAdding(true);
+    try { await add(product); notify('Added to your cart'); }
+    catch (error) { notify(getError(error)); }
+    finally { setAdding(false); }
+  }
   return (
     <article className="product-card">
-      <Link to={`/products/${product._id}`} className="product-image-wrap">
+      <Link to={`${productBase}/${product._id}`} className="product-image-wrap">
         {product.images?.[0] ? <img src={product.images[0]} alt={product.name} loading="lazy" /> : <div className="image-placeholder"><Smartphone size={46} /></div>}
         {product.discountPrice != null && product.discountPrice < product.price && <span className="discount-tag">-{Math.round((1 - product.discountPrice / product.price) * 100)}%</span>}
         {product.stock <= 0 && <span className="stock-tag">Sold out</span>}
       </Link>
       <div className="product-info">
         <span className="product-brand">{product.brand || 'Santhan pick'}</span>
-        <Link to={`/products/${product._id}`} className="product-title">{product.name}</Link>
+        <Link to={`${productBase}/${product._id}`} className="product-title">{product.name}</Link>
         <div className="product-card-bottom"><div><b>{money(productPrice(product))}</b>{product.discountPrice != null && product.discountPrice < product.price && <del>{money(product.price)}</del>}</div>
-          <button className="quick-add" disabled={product.stock <= 0} onClick={() => { add(product); notify('Added to your cart'); }} aria-label={`Add ${product.name} to cart`}><Plus size={17} /></button>
+          <button className="quick-add" disabled={product.stock <= 0 || adding} onClick={addToCart} aria-label={`Add ${product.name} to cart`}><Plus size={17} /></button>
         </div>
       </div>
     </article>
@@ -302,6 +406,8 @@ function ProductsPage() {
 
 function ProductPage() {
   const { id } = useParams();
+  const location = useLocation();
+  const productBase = location.pathname.startsWith('/customer/') ? '/customer/products' : '/products';
   const [product, setProduct] = useState(null);
   const [related, setRelated] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -310,6 +416,7 @@ function ProductPage() {
   const [image, setImage] = useState(0);
   const { add } = useCart();
   const notify = useNotice();
+  const [adding, setAdding] = useState(false);
   useEffect(() => {
     let active = true; setLoading(true); setError('');
     api.get(`/products/${id}`).then(({ data }) => {
@@ -329,7 +436,7 @@ function ProductPage() {
   return (
     <>
       <div className="wrap product-detail-page">
-        <div className="breadcrumbs"><Link to="/">Home</Link><ChevronRight size={14} /><Link to="/products">Shop</Link><ChevronRight size={14} />{product.name}</div>
+        <div className="breadcrumbs"><Link to={location.pathname.startsWith('/customer/') ? '/customer/dashboard' : '/'}>Home</Link><ChevronRight size={14} /><Link to={productBase}>Shop</Link><ChevronRight size={14} />{product.name}</div>
         <div className="product-detail">
           <div className="detail-gallery"><div className="detail-main-image">{images[image] ? <img src={images[image]} alt={product.name} /> : <div className="image-placeholder"><Smartphone size={70} /></div>}</div>
             {images.length > 1 && <div className="thumbnail-row">{images.map((src, index) => <button className={index === image ? 'selected' : ''} key={src} onClick={() => setImage(index)}><img src={src} alt={`${product.name} view ${index + 1}`} /></button>)}</div>}
@@ -338,88 +445,298 @@ function ProductPage() {
             <div className="detail-price"><b>{money(productPrice(product))}</b>{product.discountPrice != null && product.discountPrice < product.price && <del>{money(product.price)}</del>}</div>
             <p className="detail-description">{product.description}</p>
             <div className={`stock-status ${product.stock > 0 ? 'in-stock' : 'out-stock'}`}><span />{product.stock > 0 ? `${product.stock} in stock` : 'Currently unavailable'}</div>
-            {product.stock > 0 && <div className="purchase-row"><div className="quantity-picker"><button onClick={() => setQuantity(Math.max(1, quantity - 1))} aria-label="Decrease quantity"><Minus size={15} /></button><span>{quantity}</span><button onClick={() => setQuantity(Math.min(product.stock, quantity + 1))} aria-label="Increase quantity"><Plus size={15} /></button></div><button className="button button-dark add-cart" onClick={() => { add(product, quantity); notify('Added to your cart'); }}>Add to cart <ShoppingBag size={17} /></button></div>}
+            {product.stock > 0 && <div className="purchase-row"><div className="quantity-picker"><button onClick={() => setQuantity(Math.max(1, quantity - 1))} aria-label="Decrease quantity"><Minus size={15} /></button><span>{quantity}</span><button onClick={() => setQuantity(Math.min(product.stock, quantity + 1))} aria-label="Increase quantity"><Plus size={15} /></button></div><button className="button button-dark add-cart" disabled={adding} onClick={async () => { setAdding(true); try { await add(product, quantity); notify('Added to your cart'); } catch (error) { notify(getError(error)); } finally { setAdding(false); } }}>Add to cart <ShoppingBag size={17} /></button></div>}
             <div className="detail-points"><span><Check size={16} /> Genuine product</span><span><Check size={16} /> Local pickup available</span><span><Check size={16} /> Friendly after-sales care</span></div>
             {product.specifications && Object.keys(product.specifications).length > 0 && <div className="specs"><h3>Specifications</h3>{Object.entries(product.specifications).map(([key, value]) => <div key={key}><span>{key}</span><b>{value}</b></div>)}</div>}
           </div>
         </div>
       </div>
-      {related.length > 0 && <section className="section wrap"><SectionHeading eyebrow="More to love" title="You might also like" link="/products" /><div className="product-grid">{related.map((item) => <ProductCard key={item._id} product={item} />)}</div></section>}
+      {related.length > 0 && <section className="section wrap"><SectionHeading eyebrow="More to love" title="You might also like" link={productBase} /><div className="product-grid">{related.map((item) => <ProductCard key={item._id} product={item} />)}</div></section>}
     </>
   );
 }
 
-function CartPage() {
-  const { cart, setQuantity, remove } = useCart();
+function CustomerGuard({ children }) {
+  const { customer, authLoading } = useCustomer();
+  const location = useLocation();
+  if (authLoading) return <div className="wrap page-loading"><span className="spinner" /> Checking your account…</div>;
+  return customer ? children : <Navigate to="/login" replace state={{ from: location.pathname }} />;
+}
+
+function CustomerAuthPage({ signup = false }) {
+  const { setCustomer } = useCustomer();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [form, setForm] = useState({ name: '', email: '', mobile: '', password: '', confirmPassword: '' });
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  async function submit(event) {
+    event.preventDefault(); setLoading(true); setError('');
+    if (signup && form.password !== form.confirmPassword) {
+      setError('Passwords do not match.');
+      setLoading(false);
+      return;
+    }
+    try {
+      await api.post(signup ? '/auth/signup' : '/auth/customer/login',
+        signup
+          ? { name: form.name, email: form.email, mobile: form.mobile, password: form.password }
+          : { email: form.email, password: form.password });
+      const { data } = await api.get('/auth/customer/me');
+      setCustomer(data.customer || data.user || null);
+      navigate(location.state?.from || '/customer/dashboard', { replace: true });
+    } catch (requestError) { setError(getError(requestError)); }
+    finally { setLoading(false); }
+  }
+  return <div className="wrap customer-auth content-page">
+    <div className="customer-auth-card"><span className="eyebrow">{signup ? 'Join the Santhan community' : 'Welcome back'}</span>
+      <h1>{signup ? 'Create your account.' : 'Sign in to your account.'}</h1>
+      <p>{signup ? 'Track orders and keep your cart in sync.' : 'Your orders and saved cart are waiting.'}</p>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      <form className="customer-form" onSubmit={submit}>
+        {signup && <label>Full name<input required minLength="2" maxLength="100" autoComplete="name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>}
+        <label>Email address<input required type="email" autoComplete="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></label>
+        {signup && <label>Mobile number<input required type="tel" inputMode="numeric" pattern="[0-9]{8,15}" maxLength="15" autoComplete="tel" value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} /></label>}
+        <label>Password<input required type="password" minLength={signup ? 8 : undefined} autoComplete={signup ? 'new-password' : 'current-password'} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></label>
+        {signup && <label>Confirm password<input required type="password" minLength="8" autoComplete="new-password" value={form.confirmPassword} onChange={(e) => setForm({ ...form, confirmPassword: e.target.value })} /></label>}
+        <button className="button button-dark button-full" disabled={loading}>{loading ? 'Please wait…' : signup ? 'Create account' : 'Sign in'} <ArrowRight size={16} /></button>
+      </form>
+      <p className="customer-auth-switch">{signup ? 'Already have an account?' : 'New to Santhan Mobiles?'} <Link to={signup ? '/login' : '/signup'}>{signup ? 'Sign in' : 'Create an account'}</Link></p>
+    </div>
+  </div>;
+}
+function SignupPage() { return <CustomerAuthPage signup />; }
+function CustomerLoginPage() { return <CustomerAuthPage />; }
+
+function CustomerDashboard() {
+  const { customer } = useCustomer();
+  const { cart } = useCart();
+  const navigate = useNavigate();
+  const [categories, setCategories] = useState([]);
+  const [search, setSearch] = useState('');
+  useEffect(() => { api.get('/categories').then(({ data }) => setCategories(data.categories || [])).catch(() => setCategories([])); }, []);
+  const phoneCategory = categories.find((item) => /smart.?phones?|mobile phones?/i.test(`${item.name} ${item.slug}`));
+  const cartCount = cart.reduce((total, item) => total + item.quantity, 0);
+  return <>
+    <div className="wrap customer-page content-page">
+      <div className="listing-title"><div><span className="eyebrow">Your Santhan account</span><h1>Hello{customer?.name ? `, ${customer.name.split(' ')[0]}` : ''}.</h1><p>Find your next device, review your orders or update your profile.</p></div></div>
+      <div className="customer-dashboard-tools">
+        <form className="search-field customer-dashboard-search" onSubmit={(event) => { event.preventDefault(); navigate(`/customer/products?search=${encodeURIComponent(search.trim())}`); }}>
+          <Search size={18} /><input aria-label="Search products" placeholder="Search phones and accessories..." value={search} onChange={(event) => setSearch(event.target.value)} />
+          <button className="button button-dark" type="submit">Search</button>
+        </form>
+        <Link className="customer-cart-summary" to="/customer/cart"><ShoppingBag size={18} /><span>Cart</span><b>{cartCount}</b></Link>
+      </div>
+      <div className="customer-link-grid">
+        <Link to="/customer/products"><ShoppingBag /><b>Browse products</b><span>Find your next favourite.</span></Link>
+        <Link to="/customer/orders"><PackageCheck /><b>Your orders</b><span>View status and order details.</span></Link>
+        <Link to="/customer/profile"><Smartphone /><b>Your profile</b><span>Keep your contact details current.</span></Link>
+      </div>
+      <section className="customer-category-section">
+        <SectionHeading eyebrow="Find your fit" title="Shop by category" link="/customer/products" />
+        {categories.length
+          ? <div className="category-grid customer-category-grid">{categories.slice(0, 6).map((category, index) => <Link className={`category-tile category-tone-${index % 5}`} to={`/customer/products?category=${encodeURIComponent(category._id)}`} key={category._id}>
+            <div className="category-image">{category.image ? <img src={category.image} alt="" loading="lazy" /> : <Smartphone size={26} />}</div><span>{category.name}</span><ArrowRight size={16} />
+          </Link>)}</div>
+          : <p className="admin-empty">Categories are temporarily unavailable.</p>}
+      </section>
+    </div>
+    <ProductSection title="Picked for you" eyebrow="Featured products" featured link="/customer/products?featured=true" copy="A few favourites, selected by our store." />
+    <ProductSection title="Latest mobile phones" eyebrow="New arrivals" category={phoneCategory?.slug || 'smartphones'} sort="newest" link="/customer/products?sort=newest" copy="Explore the newest phones available at Santhan Mobiles." />
+  </>;
+}
+
+function CartPage({ customerRoute = false }) {
+  const { cart, setQuantity, remove, loading: cartLoading, error: cartError, refresh } = useCart();
+  const [actionError, setActionError] = useState('');
   const subtotal = cart.reduce((total, item) => total + productPrice(item.product) * item.quantity, 0);
+  async function changeQuantity(id, quantity) {
+    setActionError('');
+    try { await setQuantity(id, quantity); } catch (requestError) { setActionError(getError(requestError)); }
+  }
+  async function removeItem(id) {
+    setActionError('');
+    try { await remove(id); } catch (requestError) { setActionError(getError(requestError)); }
+  }
   return (
     <div className="wrap content-page">
-      <div className="breadcrumbs"><Link to="/">Home</Link><ChevronRight size={14} />Your cart</div>
+      <div className="breadcrumbs"><Link to={customerRoute ? '/customer/dashboard' : '/'}>Home</Link><ChevronRight size={14} />Your cart</div>
       <div className="listing-title"><div><span className="eyebrow">Almost yours</span><h1>Your cart</h1></div><span className="result-count">{cart.length} {cart.length === 1 ? 'item' : 'items'}</span></div>
-      {!cart.length ? <div className="empty-cart"><span className="empty-icon"><ShoppingBag /></span><h2>Your cart is taking a little break.</h2><p>Let's find something you'll love.</p><Link className="button button-dark" to="/products">Browse the collection <ArrowRight size={17} /></Link></div> :
-        <div className="cart-layout"><div className="cart-items">{cart.map(({ product, quantity }) => <article className="cart-item" key={product._id}>
-          <Link to={`/products/${product._id}`} className="cart-item-image">{product.images?.[0] ? <img src={product.images[0]} alt={product.name} /> : <Smartphone />}</Link>
-          <div className="cart-item-info"><span className="product-brand">{product.brand}</span><Link className="product-title" to={`/products/${product._id}`}>{product.name}</Link><span className="cart-item-price">{money(productPrice(product))}</span>
-            <div className="cart-item-actions"><div className="quantity-picker"><button onClick={() => setQuantity(product._id, quantity - 1)} aria-label="Decrease quantity"><Minus size={14} /></button><span>{quantity}</span><button disabled={quantity >= product.stock} onClick={() => setQuantity(product._id, quantity + 1)} aria-label="Increase quantity"><Plus size={14} /></button></div><button className="remove-link" onClick={() => remove(product._id)}>Remove</button></div>
+      {(actionError || cartError) && <div className="form-error" role="alert">{actionError || cartError}</div>}
+      {cartLoading ? <div className="page-loading"><span className="spinner" /> Loading your cart…</div> : cartError && !cart.length ? <div className="empty-cart"><h2>We couldn’t load your cart.</h2><button className="button button-outline" onClick={refresh}>Try again</button></div> : !cart.length ? <div className="empty-cart"><span className="empty-icon"><ShoppingBag /></span><h2>Your cart is taking a little break.</h2><p>Let's find something you'll love.</p><Link className="button button-dark" to={customerRoute ? '/customer/products' : '/products'}>Browse the collection <ArrowRight size={17} /></Link></div> :
+        <div className="cart-layout"><div className="cart-items">{cart.map(({ product, quantity, _id: cartItemId }) => <article className="cart-item" key={cartItemId || product._id}>
+          <Link to={`${customerRoute ? '/customer/products' : '/products'}/${product._id}`} className="cart-item-image">{product.images?.[0] ? <img src={product.images[0]} alt={product.name} /> : <Smartphone />}</Link>
+          <div className="cart-item-info"><span className="product-brand">{product.brand}</span><Link className="product-title" to={`${customerRoute ? '/customer/products' : '/products'}/${product._id}`}>{product.name}</Link><span className="cart-item-price">{money(productPrice(product))}</span>
+            <div className="cart-item-actions"><div className="quantity-picker"><button onClick={() => changeQuantity(cartItemId || product._id, quantity - 1)} aria-label="Decrease quantity"><Minus size={14} /></button><span>{quantity}</span><button disabled={quantity >= product.stock} onClick={() => changeQuantity(cartItemId || product._id, quantity + 1)} aria-label="Increase quantity"><Plus size={14} /></button></div><button className="remove-link" onClick={() => removeItem(cartItemId || product._id)}>Remove</button></div>
           </div><b className="cart-line-total">{money(productPrice(product) * quantity)}</b>
         </article>)}</div>
-        <aside className="order-summary"><h2>Order summary</h2><div><span>Subtotal</span><b>{money(subtotal)}</b></div><div><span>Delivery</span><span>Arrange with store</span></div><p>We’ll confirm pickup or delivery details when we get in touch.</p><div className="summary-total"><span>Total</span><b>{money(subtotal)}</b></div><Link className="button button-dark button-full" to="/checkout">Continue to checkout <ArrowRight size={17} /></Link><Link className="continue-link" to="/products"><ArrowLeft size={15} /> Continue shopping</Link></aside>
+        <aside className="order-summary"><h2>Order summary</h2><div><span>Subtotal</span><b>{money(subtotal)}</b></div><div><span>Delivery</span><span>Arrange with store</span></div><p>We’ll confirm pickup or delivery details when we get in touch.</p><div className="summary-total"><span>Total</span><b>{money(subtotal)}</b></div><Link className="button button-dark button-full" to={customerRoute ? '/customer/checkout' : '/checkout'}>Continue to checkout <ArrowRight size={17} /></Link><Link className="continue-link" to={customerRoute ? '/customer/products' : '/products'}><ArrowLeft size={15} /> Continue shopping</Link></aside>
         </div>}
     </div>
   );
 }
 
 function CheckoutPage() {
-  const { cart, clear } = useCart();
-  const notify = useNotice();
+  const { customer, authLoading } = useCustomer();
+  if (authLoading) return <div className="wrap page-loading"><span className="spinner" /> Checking your account…</div>;
+  if (customer) return <Navigate to="/customer/checkout" replace />;
+  return <div className="wrap customer-auth content-page"><div className="customer-auth-card"><span className="eyebrow">Secure checkout</span><h1>Sign in to place your order.</h1><p>Checkout uses your account and saved server cart. Your guest cart will remain on this device.</p><Link className="button button-dark button-full" to="/login" state={{ from: '/customer/checkout' }}>Sign in to continue <ArrowRight size={16} /></Link><p className="customer-auth-switch">New customer? <Link to="/signup" state={{ from: '/customer/checkout' }}>Create an account</Link></p></div></div>;
+}
+
+function CustomerCheckoutPage() {
+  const { cart, clear, loading: cartLoading, error: cartError, refresh } = useCart();
+  const { customer } = useCustomer();
   const navigate = useNavigate();
+  const keyRef = useRef('');
   const [submitting, setSubmitting] = useState(false);
-  const [form, setForm] = useState({ name: '', mobile: '', address: '', fulfillment: 'pickup', paymentMethod: 'cash_on_delivery', notes: '' });
+  const [error, setError] = useState('');
+  const [form, setForm] = useState({ address: customer?.address || '', city: '', state: '', pincode: '', notes: '' });
   const total = cart.reduce((sum, item) => sum + productPrice(item.product) * item.quantity, 0);
   const update = (event) => setForm((current) => ({ ...current, [event.target.name]: event.target.value }));
   async function submit(event) {
     event.preventDefault();
-    if (!cart.length) return;
-    setSubmitting(true);
+    if (!cart.length || submitting) return;
+    setSubmitting(true); setError('');
+    if (!keyRef.current) keyRef.current = globalThis.crypto?.randomUUID?.() || `order-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     try {
-      const { data } = await api.post('/orders', { ...form, items: cart.map(({ product, quantity }) => ({ product: product._id, quantity })) });
-      clear(); navigate('/order-success', { state: { order: data.order } });
-    } catch (error) { notify(getError(error)); setSubmitting(false); }
+      const { data } = await api.post('/orders/checkout',
+        { address: form.address, city: form.city, state: form.state, pincode: form.pincode, notes: form.notes },
+        { headers: { 'Idempotency-Key': keyRef.current } });
+      await clear();
+      navigate('/order-success', { state: { order: data.order, customerOrder: true } });
+    } catch (requestError) { setError(getError(requestError)); }
+    finally { setSubmitting(false); }
   }
-  if (!cart.length) return <div className="wrap empty-cart"><h2>Your cart is empty.</h2><Link className="button button-dark" to="/products">Shop products</Link></div>;
-  return (
-    <div className="wrap content-page">
-      <div className="breadcrumbs"><Link to="/">Home</Link><ChevronRight size={14} /><Link to="/cart">Cart</Link><ChevronRight size={14} />Checkout</div>
-      <div className="listing-title"><div><span className="eyebrow">Just a few details</span><h1>Checkout</h1><p>No online payment needed — we’ll confirm your order with you.</p></div></div>
-      <form className="checkout-layout" onSubmit={submit}>
-        <div className="checkout-form">
-          <section className="form-section"><h2>Your details</h2>
-            <label>Full name<input required minLength="2" maxLength="100" name="name" value={form.name} onChange={update} autoComplete="name" /></label>
-            <label>Mobile number<input required pattern="[0-9+() -]{8,20}" name="mobile" value={form.mobile} onChange={update} autoComplete="tel" placeholder="Your contact number" /></label>
-            <label>Delivery address <span className="optional">{form.fulfillment === 'pickup' ? 'Optional for pickup' : 'Required'}</span><textarea required={form.fulfillment === 'delivery'} name="address" value={form.address} onChange={update} maxLength="500" rows="3" placeholder="Street, area, town" /></label>
-          </section>
-          <section className="form-section"><h2>How would you like to receive it?</h2>
-            <label className="choice-card"><input type="radio" name="fulfillment" value="pickup" checked={form.fulfillment === 'pickup'} onChange={update} /><span><b>Pick up in store</b><small>We’ll let you know when it’s ready.</small></span><PackageCheck size={19} /></label>
-            <label className="choice-card"><input type="radio" name="fulfillment" value="delivery" checked={form.fulfillment === 'delivery'} onChange={update} /><span><b>Local delivery</b><small>Our team will confirm availability and delivery details.</small></span><Truck size={19} /></label>
-          </section>
-          <section className="form-section"><h2>Payment</h2>
-            <label className="choice-card"><input type="radio" name="paymentMethod" value="cash_on_delivery" checked={form.paymentMethod === 'cash_on_delivery'} onChange={update} /><span><b>Cash on delivery</b><small>Pay when your order arrives.</small></span></label>
-            <label className="choice-card"><input type="radio" name="paymentMethod" value="cash_at_store" checked={form.paymentMethod === 'cash_at_store'} onChange={update} /><span><b>Pay at pickup</b><small>Pay in person at our store.</small></span></label>
-            <label>Anything else we should know? <span className="optional">Optional</span><textarea name="notes" value={form.notes} onChange={update} rows="2" maxLength="500" /></label>
-          </section>
-        </div>
-        <aside className="order-summary"><h2>Your order</h2>{cart.map(({ product, quantity }) => <div className="checkout-line" key={product._id}><span>{product.name} × {quantity}</span><b>{money(productPrice(product) * quantity)}</b></div>)}<div className="summary-total"><span>Total</span><b>{money(total)}</b></div><button className="button button-dark button-full" type="submit" disabled={submitting}>{submitting ? 'Placing order…' : 'Place my order'} <ArrowRight size={17} /></button><small className="secure-note"><ShieldCheck size={15} /> Your order is reserved securely. No payment is taken online.</small></aside>
+  if (cartLoading) return <div className="wrap page-loading"><span className="spinner" /> Loading your saved cart…</div>;
+  if (cartError) return <div className="wrap empty-cart"><h2>We couldn’t load your saved cart.</h2><p>{cartError}</p><button className="button button-outline" onClick={refresh}>Try again</button></div>;
+  if (!cart.length) return <div className="wrap empty-cart"><h2>Your cart is empty.</h2><p>Add products to your saved cart before checkout.</p><Link className="button button-dark" to="/customer/products">Shop products</Link></div>;
+  return <div className="wrap content-page customer-page">
+    <div className="breadcrumbs"><Link to="/customer/dashboard">Account</Link><ChevronRight size={14} /><Link to="/customer/cart">Cart</Link><ChevronRight size={14} />Checkout</div>
+    <div className="listing-title"><div><span className="eyebrow">Cash on delivery</span><h1>Checkout</h1><p>Order as {customer?.email || customer?.name || 'signed-in customer'}.</p></div></div>
+    {error && <div className="form-error" role="alert">{error}</div>}
+    <form className="checkout-layout customer-checkout" onSubmit={submit}>
+      <div className="checkout-form">
+        <section className="form-section"><h2>Delivery address</h2>
+          <label>Address<input required maxLength="500" name="address" value={form.address} onChange={update} autoComplete="street-address" /></label>
+          <div className="customer-form-row"><label>City<input required maxLength="100" name="city" value={form.city} onChange={update} autoComplete="address-level2" /></label><label>State<input required maxLength="100" name="state" value={form.state} onChange={update} autoComplete="address-level1" /></label></div>
+          <label>PIN code<input required inputMode="numeric" pattern="[0-9]{6}" maxLength="6" name="pincode" value={form.pincode} onChange={update} autoComplete="postal-code" /></label>
+          <label>Order notes <span className="optional">Optional</span><textarea name="notes" value={form.notes} onChange={update} maxLength="500" rows="3" /></label>
+        </section>
+        <section className="form-section"><h2>Payment method</h2><div className="choice-card customer-cod"><span><b>Cash on delivery</b><small>Pay when your order is delivered.</small></span><b>COD</b></div></section>
+      </div>
+      <aside className="order-summary"><h2>Your saved cart</h2>{cart.map(({ product, quantity, _id }) => <div className="checkout-line customer-order-item" key={_id || product._id}><img src={product.images?.[0] || imageFallback} alt="" loading="lazy" /><span>{product.name} × {quantity}</span><b>{money(productPrice(product) * quantity)}</b></div>)}<div className="summary-total"><span>Total</span><b>{money(total)}</b></div><button className="button button-dark button-full" type="submit" disabled={submitting}>{submitting ? 'Placing order…' : 'Place order'} <ArrowRight size={17} /></button><small className="secure-note"><ShieldCheck size={15} /> No online payment is taken. Your order is only confirmed after the server accepts it.</small></aside>
+    </form>
+  </div>;
+}
+
+function CustomerOrders() {
+  const [orders, setOrders] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    api.get('/orders/my-orders').then(({ data }) => setOrders(data.orders || []))
+      .catch((requestError) => setError(getError(requestError))).finally(() => setLoading(false));
+  }, []);
+  return <div className="wrap customer-page content-page">
+    <div className="listing-title"><div><span className="eyebrow">Your purchases</span><h1>Your orders</h1><p>Order updates and details in one place.</p></div></div>
+    {loading ? <div className="page-loading"><span className="spinner" /> Loading your orders…</div>
+      : error ? <div className="form-error" role="alert">{error}</div>
+        : !orders.length ? <div className="empty-cart"><PackageCheck /><h2>No orders yet.</h2><p>Your placed orders will appear here.</p><Link className="button button-dark" to="/customer/products">Browse products</Link></div>
+          : <div className="customer-order-list">{orders.map((order) => <Link className="customer-order-card" key={order._id} to={`/customer/orders/${order._id}`}>
+            <span><b>Order {order.orderId || order._id}</b><small>{order.createdAt ? new Date(order.createdAt).toLocaleDateString('en-IN', { dateStyle: 'medium' }) : 'Date unavailable'}</small></span>
+            <span className={`status-pill status-${(order.status || 'pending').toLowerCase().replaceAll(' ', '-')}`}>{order.status || 'Pending'}</span>
+            <b>{money(order.totalAmount ?? order.total ?? 0)}</b><ChevronRight size={18} />
+          </Link>)}</div>}
+  </div>;
+}
+
+function CustomerOrderDetails() {
+  const { id } = useParams();
+  const [order, setOrder] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [cancelling, setCancelling] = useState(false);
+  useEffect(() => {
+    let active = true;
+    api.get(`/orders/my-orders/${id}`).then(({ data }) => { if (active) setOrder(data.order || data); })
+      .catch((requestError) => { if (active) setError(getError(requestError)); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [id]);
+  async function cancelOrder() {
+    setCancelling(true); setError('');
+    try { const { data } = await api.post(`/orders/my-orders/${id}/cancel`); setOrder(data.order || data); }
+    catch (requestError) { setError(getError(requestError)); }
+    finally { setCancelling(false); }
+  }
+  if (loading) return <div className="wrap page-loading"><span className="spinner" /> Loading order…</div>;
+  if (error && !order) return <div className="wrap customer-page content-page"><div className="form-error" role="alert">{error}</div><Link to="/customer/orders">Back to orders</Link></div>;
+  const items = order?.items || [];
+  const canCancel = (order?.status || '').toLowerCase() === 'pending';
+  return <div className="wrap customer-page content-page">
+    <div className="breadcrumbs"><Link to="/customer/orders">Your orders</Link><ChevronRight size={14} />Order details</div>
+    <div className="listing-title"><div><span className="eyebrow">Order details</span><h1>{order?.orderId || order?._id}</h1><p>{order?.createdAt ? new Date(order.createdAt).toLocaleString('en-IN') : ''}</p></div><span className={`status-pill status-${(order?.status || 'pending').toLowerCase().replaceAll(' ', '-')}`}>{order?.status || 'Pending'}</span></div>
+    {error && <div className="form-error" role="alert">{error}</div>}
+    <section className="customer-order-detail">
+      <h2>Items</h2>{items.map((item, index) => {
+        const product = item.product && typeof item.product === 'object' ? item.product : item;
+        const name = product.name || item.name || 'Product';
+        const price = item.unitPrice ?? item.price ?? productPrice(product);
+        return <div className="checkout-line customer-order-item" key={item._id || `${name}-${index}`}>{item.image && <img src={item.image} alt="" loading="lazy" />}<span>{name} × {item.quantity}</span><b>{money(price * item.quantity)}</b></div>;
+      })}
+      <div className="summary-total"><span>Total</span><b>{money(order?.totalAmount ?? order?.total ?? 0)}</b></div>
+      {(order?.address || order?.city) && <div className="customer-order-address"><b>Delivery address</b><span>{[order.address, order.city, order.state, order.pincode].filter(Boolean).join(', ')}</span></div>}
+      <div className="customer-order-address"><b>Payment method</b><span>{order?.paymentMethod === 'cash_on_delivery' ? 'Cash on delivery' : order?.paymentMethod || 'Not specified'}</span></div>
+      {canCancel && <button className="button button-outline" disabled={cancelling} onClick={cancelOrder}>{cancelling ? 'Cancelling…' : 'Cancel order'}</button>}
+    </section>
+  </div>;
+}
+
+function CustomerProfile() {
+  const { customer, setCustomer } = useCustomer();
+  const [form, setForm] = useState({ name: '', email: '', mobile: '', address: '' });
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  useEffect(() => {
+    api.get('/customers/me').then(({ data }) => {
+      const profile = data.customer || data;
+      setForm({ name: profile.name || '', email: profile.email || '', mobile: profile.mobile || '', address: profile.address || '' });
+    }).catch((requestError) => setError(getError(requestError))).finally(() => setLoading(false));
+  }, []);
+  async function submit(event) {
+    event.preventDefault(); setSaving(true); setError(''); setSuccess('');
+    try {
+      const { data } = await api.put('/customers/me', form);
+      const profile = data.customer || data;
+      setForm({ name: profile.name || form.name, email: profile.email || form.email, mobile: profile.mobile || form.mobile, address: profile.address || form.address });
+      setCustomer((current) => ({ ...current, ...profile }));
+      setSuccess('Your profile has been updated.');
+    } catch (requestError) { setError(getError(requestError)); }
+    finally { setSaving(false); }
+  }
+  return <div className="wrap customer-page content-page">
+    <div className="listing-title"><div><span className="eyebrow">Account settings</span><h1>Your profile</h1><p>Update your contact details.</p></div></div>
+    {loading ? <div className="page-loading"><span className="spinner" /> Loading your profile…</div> : <section className="customer-profile-card">
+      {error && <div className="form-error" role="alert">{error}</div>}{success && <div className="customer-success" role="status">{success}</div>}
+      <form className="customer-form" onSubmit={submit}>
+        <label>Full name<input required minLength="2" maxLength="100" autoComplete="name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
+        <label>Email address<input required type="email" autoComplete="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></label>
+        <label>Mobile number<input required type="tel" inputMode="numeric" pattern="[0-9]{8,15}" maxLength="15" autoComplete="tel" value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} /></label>
+        <label>Address<input maxLength="500" autoComplete="street-address" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></label>
+        <button className="button button-dark" disabled={saving}>{saving ? 'Saving…' : 'Save changes'} <Check size={16} /></button>
       </form>
-    </div>
-  );
+    </section>}
+  </div>;
 }
 
 function OrderSuccessPage() {
   const { state } = useLocation();
   const order = state?.order;
-  return <div className="wrap success-page"><span className="success-check"><Check size={32} /></span><span className="eyebrow">Order received</span><h1>Thanks for choosing<br />Santhan Mobiles.</h1><p>We’ve received your order and our team will be in touch to confirm the next steps.</p>
+  return <div className="wrap success-page"><span className="success-check"><Check size={32} /></span><span className="eyebrow">Order received</span><h1>Thanks for choosing<br />Santhan Mobiles.</h1><p>Your order was accepted. Our team will be in touch to confirm the next steps.</p>
     {order && <div className="order-id-card"><span>Your order number</span><b>{order.orderId}</b><small>Keep this number to track your order.</small></div>}
-    <div className="success-actions"><Link className="button button-dark" to={order ? `/track-order?orderId=${encodeURIComponent(order.orderId)}` : '/track-order'}>Track your order <ArrowRight size={16} /></Link><Link className="button button-outline" to="/products">Keep browsing</Link></div>
+    <div className="success-actions">{state?.customerOrder ? <Link className="button button-dark" to="/customer/orders">View my orders <ArrowRight size={16} /></Link> : <Link className="button button-dark" to={order ? `/track-order?orderId=${encodeURIComponent(order.orderId)}` : '/track-order'}>Track your order <ArrowRight size={16} /></Link>}<Link className="button button-outline" to={state?.customerOrder ? '/customer/products' : '/products'}>Keep browsing</Link></div>
   </div>;
 }
 
@@ -681,7 +998,7 @@ function AdminOrders() {
     <section className="admin-panel"><div className="admin-table-wrap"><table><thead><tr><th>Order</th><th>Customer</th><th>Items</th><th>Date</th><th>Total</th><th>Status</th><th /></tr></thead><tbody>
       {orders.map((order) => <tr key={order._id}><td><b>{order.orderId}</b><small className="table-subline">{order.fulfillment === 'pickup' ? 'Pickup' : 'Delivery'}</small></td><td>{order.customer?.name || order.customerName}<small className="table-subline">{order.customer?.mobile || order.mobile}</small></td><td>{order.items?.reduce((sum, item) => sum + item.quantity, 0) || 0}</td><td>{new Date(order.createdAt).toLocaleDateString('en-IN')}</td><td>{money(order.total)}</td><td><select className="status-select" aria-label={`Update status for ${order.orderId}`} value={order.status} onChange={(e) => updateStatus(order, e.target.value)}>{orderStatuses.map((item) => <option key={item}>{item}</option>)}</select></td><td><button className="table-action-link" onClick={() => setSelected(order)}>View details</button></td></tr>)}
     </tbody></table>{!orders.length && !error && <p className="admin-empty">No orders found.</p>}</div></section>
-    {selected && <div className="modal-backdrop" onClick={() => setSelected(null)}><section className="customer-modal order-modal" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setSelected(null)} aria-label="Close"><X size={18} /></button><span className="eyebrow">Order details</span><h2>{selected.orderId}</h2><p>{new Date(selected.createdAt).toLocaleString('en-IN')} · <StatusPill status={selected.status} /></p><div className="order-customer-details"><b>{selected.customerName}</b><a href={`tel:${selected.mobile}`}>{selected.mobile}</a><span>{selected.fulfillment === 'pickup' ? 'Store pickup' : `Delivery: ${selected.address || 'Address not provided'}`}</span><span>Payment: {selected.paymentMethod === 'cash_at_store' ? 'Pay at pickup' : 'Cash on delivery'}</span>{selected.notes && <span>Note: {selected.notes}</span>}</div><h3>Items</h3>{selected.items.map((item) => <div className="history-row" key={item.product}><span>{item.name}<small>{money(item.unitPrice)} each × {item.quantity}</small></span><b>{money(item.unitPrice * item.quantity)}</b></div>)}<div className="order-modal-total"><span>Total</span><b>{money(selected.total)}</b></div></section></div>}
+    {selected && <div className="modal-backdrop" onClick={() => setSelected(null)}><section className="customer-modal order-modal" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setSelected(null)} aria-label="Close"><X size={18} /></button><span className="eyebrow">Order details</span><h2>{selected.orderId}</h2><p>{new Date(selected.createdAt).toLocaleString('en-IN')} · <StatusPill status={selected.status} /></p><div className="order-customer-details"><b>{selected.customerName}</b><a href={`tel:${selected.mobile}`}>{selected.mobile}</a><span>{selected.fulfillment === 'pickup' ? 'Store pickup' : `Delivery: ${[selected.address, selected.city, selected.state, selected.pincode].filter(Boolean).join(', ') || 'Address not provided'}`}</span><span>Payment: {selected.paymentMethod === 'cash_at_store' ? 'Pay at pickup' : 'Cash on delivery'}</span>{selected.notes && <span>Note: {selected.notes}</span>}</div><h3>Items</h3>{selected.items.map((item) => <div className="history-row" key={item.product}><span>{item.name}<small>{money(item.unitPrice)} each × {item.quantity} · {selected.status === 'Cancelled' ? `Restocked ${item.quantity}` : `Reserved ${item.quantity}`}</small></span><b>{money(item.unitPrice * item.quantity)}</b></div>)}<div className="order-modal-total"><span>Total</span><b>{money(selected.total)}</b></div></section></div>}
   </div>;
 }
 
