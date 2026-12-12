@@ -199,8 +199,8 @@ function StoreLayout() {
             {customer && <><NavLink to="/customer/dashboard" onClick={() => setMenuOpen(false)}>My account</NavLink><NavLink to="/customer/orders" onClick={() => setMenuOpen(false)}>Orders</NavLink></>}
           </nav>
           <div className="header-actions">
-            <Link className="track-link" to="/track-order">Track order</Link>
-            {customer ? <Link className="track-link" to="/customer/dashboard">{customer.name || 'Account'}</Link> : <Link className="track-link" to="/login">Sign in</Link>}
+            <Link className="track-link track-desktop" to="/track-order">Track order</Link>
+            {customer ? <Link className="track-link mobile-auth-link" to="/customer/dashboard">{customer.name || 'Account'}</Link> : <Link className="track-link mobile-auth-link" to="/login">Sign in</Link>}
             <Link className="admin-login-button" to="/admin/login"><ShieldCheck size={16} /><span>Admin</span></Link>
             <Link className="cart-button" to={customer ? '/customer/cart' : '/cart'} aria-label={`Cart, ${count} items`}><ShoppingBag size={19} /><span>Cart</span><em>{count}</em></Link>
             {customer && <button className="customer-logout" onClick={logout} aria-label="Sign out"><LogOut size={17} /></button>}
